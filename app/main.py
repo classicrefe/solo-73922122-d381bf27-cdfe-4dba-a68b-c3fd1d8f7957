@@ -11,9 +11,10 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import db
+from .holding import find_holding_segments, segment_qualifies
 from .planner import Firing, Piece, build_plan
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -21,6 +22,11 @@ STATIC_DIR = BASE_DIR / "static"
 
 MAX_PIECES = 8
 MAX_FIRINGS = 3
+MAX_HOLDING_READINGS = 200
+MAX_HOLDING_OUTAGES = 1000
+# 时刻以开烧后整秒计，给一个远大于真实烧成时长的安全上限即可。
+MAX_SEC = 1_000_000_000
+MAX_TEMP_C = 100_000
 
 
 @asynccontextmanager
@@ -73,6 +79,73 @@ class FiringMutation(FiringIn, ExpectedRevision):
 
 class ConfirmIn(BaseModel):
     expected_revision: Annotated[int, Field(ge=0)]
+
+
+class HoldingSpecIn(BaseModel):
+    temp_min: Annotated[int, Field(ge=-MAX_TEMP_C, le=MAX_TEMP_C)]
+    temp_max: Annotated[int, Field(ge=-MAX_TEMP_C, le=MAX_TEMP_C)]
+    min_hold_seconds: Annotated[int, Field(ge=1, le=MAX_SEC)]
+    expected_revision: Annotated[int, Field(ge=0)]
+
+    @model_validator(mode="after")
+    def _check_bounds(self):
+        if self.temp_min > self.temp_max:
+            raise ValueError("温度下限不能高于上限")
+        return self
+
+
+class ReadingIn(BaseModel):
+    t_sec: Annotated[int, Field(ge=0, le=MAX_SEC)]
+    temp_c: Annotated[int, Field(ge=-MAX_TEMP_C, le=MAX_TEMP_C)]
+
+
+class HoldingReadingsIn(BaseModel):
+    readings: list[ReadingIn] = Field(max_length=MAX_HOLDING_READINGS)
+    expected_revision: Annotated[int, Field(ge=0)]
+
+    @model_validator(mode="after")
+    def _check_unique_time(self):
+        times = [r.t_sec for r in self.readings]
+        if len(times) != len(set(times)):
+            raise ValueError("测温记录的时刻不能重复")
+        return self
+
+
+class OutageIn(BaseModel):
+    start_sec: Annotated[int, Field(ge=0, le=MAX_SEC)]
+    end_sec: Annotated[int, Field(ge=0, le=MAX_SEC + 1)]
+
+    @model_validator(mode="after")
+    def _check_span(self):
+        if self.end_sec <= self.start_sec:
+            raise ValueError("停电区间必须含起点、不含终点，终点须严格晚于起点")
+        return self
+
+
+class HoldingOutagesIn(BaseModel):
+    outages: list[OutageIn] = Field(max_length=MAX_HOLDING_OUTAGES)
+    expected_revision: Annotated[int, Field(ge=0)]
+
+    @model_validator(mode="after")
+    def _check_non_overlap(self):
+        ordered = sorted(self.outages, key=lambda o: o.start_sec)
+        for prev, cur in zip(ordered, ordered[1:]):
+            # 首尾相接（prev.end == cur.start）允许：各自仍是含起点不含终点。
+            if cur.start_sec < prev.end_sec:
+                raise ValueError("停电区间不能相互重叠")
+        return self
+
+
+class SignoffIn(BaseModel):
+    start_sec: Annotated[int, Field(ge=0, le=MAX_SEC)]
+    end_sec: Annotated[int, Field(ge=1, le=MAX_SEC + 1)]
+    expected_revision: Annotated[int, Field(ge=0)]
+
+    @model_validator(mode="after")
+    def _check_span(self):
+        if self.end_sec <= self.start_sec:
+            raise ValueError("保温时段必须含起点、不含终点，终点须严格晚于起点")
+        return self
 
 
 # --------------------------------------------------------------------------
@@ -144,6 +217,42 @@ def _firing_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _holding_summary(conn: sqlite3.Connection, firing_id: int) -> dict[str, Any]:
+    """已确认炉次旁的保温签单摘要（刷新后照常可见）。"""
+    spec = conn.execute(
+        "SELECT temp_min, temp_max, min_hold_seconds FROM holding_specs"
+        " WHERE firing_id = ?",
+        (firing_id,),
+    ).fetchone()
+    latest = conn.execute(
+        "SELECT * FROM holding_signoffs WHERE firing_id = ? ORDER BY id DESC LIMIT 1",
+        (firing_id,),
+    ).fetchone()
+    reading_count = conn.execute(
+        "SELECT COUNT(*) AS c FROM holding_readings WHERE firing_id = ?",
+        (firing_id,),
+    ).fetchone()["c"]
+    outage_count = conn.execute(
+        "SELECT COUNT(*) AS c FROM holding_outages WHERE firing_id = ?",
+        (firing_id,),
+    ).fetchone()["c"]
+    return {
+        "has_spec": spec is not None,
+        "spec": (
+            {
+                "temp_min": spec["temp_min"],
+                "temp_max": spec["temp_max"],
+                "min_hold_seconds": spec["min_hold_seconds"],
+            }
+            if spec
+            else None
+        ),
+        "reading_count": reading_count,
+        "outage_count": outage_count,
+        "latest_signoff": _signoff_row(latest) if latest else None,
+    }
+
+
 def _plan_row(row: sqlite3.Row) -> dict[str, Any]:
     payload = json.loads(row["payload"])
     payload["id"] = row["id"]
@@ -202,6 +311,9 @@ def state(conn: sqlite3.Connection = Depends(get_conn)):
     locked_firings = conn.execute(
         "SELECT * FROM firings WHERE locked = 1 ORDER BY locked_plan_id, seq"
     ).fetchall()
+    holding = {
+        row["id"]: _holding_summary(conn, row["id"]) for row in locked_firings
+    }
     draft_row = conn.execute(
         "SELECT * FROM plans WHERE status = 'draft' ORDER BY id DESC LIMIT 1"
     ).fetchone()
@@ -210,11 +322,16 @@ def state(conn: sqlite3.Connection = Depends(get_conn)):
     ).fetchall()
     return {
         "revision": revision,
-        "limits": {"pieces": MAX_PIECES, "firings": MAX_FIRINGS},
+        "limits": {
+            "pieces": MAX_PIECES,
+            "firings": MAX_FIRINGS,
+            "holding_readings": MAX_HOLDING_READINGS,
+        },
         "pieces": [_piece_row(r) for r in pieces],
         "firings": [_firing_row(r) for r in firings],
         "locked_pieces": [_piece_row(r) for r in locked_pieces],
         "locked_firings": [_firing_row(r) for r in locked_firings],
+        "holding": holding,
         "draft": _plan_row(draft_row) if draft_row else None,
         "confirmed": [_plan_row(r) for r in confirmed],
     }
@@ -530,6 +647,300 @@ def confirm_plan(
         "revision": revision,
         "locked_pieces": piece_ids,
         "locked_firings": firing_ids,
+    }
+
+
+# --------------------------------------------------------------------------
+# 保温签单（仅已确认/锁定炉次）
+# --------------------------------------------------------------------------
+SIGNOFF_STATUS_TEXT = {
+    "signed": "已签字",
+    "resign_required": "待复签",
+    "superseded": "已被重签替代",
+}
+
+
+def _require_locked_firing(
+    conn: sqlite3.Connection, firing_id: int
+) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM firings WHERE id = ?", (firing_id,)
+    ).fetchone()
+    if row is None:
+        raise ApiError(404, "firing_missing", "炉次不存在")
+    if not row["locked"]:
+        raise ApiError(
+            409,
+            "firing_not_confirmed",
+            "炉次尚未确认锁定，不能登记保温签单；请先在排单中确认。",
+        )
+    return row
+
+
+def _load_holding(conn: sqlite3.Connection, firing_id: int) -> dict[str, Any]:
+    spec = conn.execute(
+        "SELECT * FROM holding_specs WHERE firing_id = ?", (firing_id,)
+    ).fetchone()
+    readings = [
+        {"t_sec": r["t_sec"], "temp_c": r["temp_c"]}
+        for r in conn.execute(
+            "SELECT t_sec, temp_c FROM holding_readings WHERE firing_id = ?"
+            " ORDER BY t_sec",
+            (firing_id,),
+        ).fetchall()
+    ]
+    outages = [
+        {"start_sec": r["start_sec"], "end_sec": r["end_sec"]}
+        for r in conn.execute(
+            "SELECT start_sec, end_sec FROM holding_outages WHERE firing_id = ?"
+            " ORDER BY start_sec, id",
+            (firing_id,),
+        ).fetchall()
+    ]
+    signoffs = [
+        _signoff_row(r)
+        for r in conn.execute(
+            "SELECT * FROM holding_signoffs WHERE firing_id = ? ORDER BY id DESC"
+            " LIMIT 50",
+            (firing_id,),
+        ).fetchall()
+    ]
+    spec_view = None
+    segments: list[dict[str, Any]] = []
+    if spec is not None:
+        spec_view = {
+            "temp_min": spec["temp_min"],
+            "temp_max": spec["temp_max"],
+            "min_hold_seconds": spec["min_hold_seconds"],
+            "updated_at": spec["updated_at"],
+        }
+        segments = find_holding_segments(
+            readings,
+            [(o["start_sec"], o["end_sec"]) for o in outages],
+            spec["temp_min"],
+            spec["temp_max"],
+            spec["min_hold_seconds"],
+        )
+    return {
+        "firing_id": firing_id,
+        "spec": spec_view,
+        "readings": readings,
+        "outages": outages,
+        "segments": segments,
+        "signoffs": signoffs,
+        "latest_signoff": signoffs[0] if signoffs else None,
+        "limits": {"readings": MAX_HOLDING_READINGS},
+    }
+
+
+def _signoff_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "start_sec": row["start_sec"],
+        "end_sec": row["end_sec"],
+        "duration_sec": row["end_sec"] - row["start_sec"],
+        "status": row["status"],
+        "status_text": SIGNOFF_STATUS_TEXT.get(row["status"], row["status"]),
+        "active": bool(row["active"]),
+        "note": row["note"],
+        "created_at": row["created_at"],
+    }
+
+
+def _reevaluate_latest_signoff(
+    conn: sqlite3.Connection, firing_id: int
+) -> None:
+    """资料或工艺改动后复核最新签单：原签时段不再全段达标即转待复签。
+
+    只降级、从不自动恢复；原签时段原样保留。无工艺要求时无法判定达标，
+    同样要求重新签字。
+    """
+    active_row = conn.execute(
+        "SELECT * FROM holding_signoffs WHERE firing_id = ? AND active = 1",
+        (firing_id,),
+    ).fetchone()
+    if active_row is None or active_row["status"] != "signed":
+        return
+    spec = conn.execute(
+        "SELECT * FROM holding_specs WHERE firing_id = ?", (firing_id,)
+    ).fetchone()
+    still_ok = False
+    if spec is not None:
+        readings = [
+            (r["t_sec"], r["temp_c"])
+            for r in conn.execute(
+                "SELECT t_sec, temp_c FROM holding_readings WHERE firing_id = ?",
+                (firing_id,),
+            ).fetchall()
+        ]
+        outages = [
+            (r["start_sec"], r["end_sec"])
+            for r in conn.execute(
+                "SELECT start_sec, end_sec FROM holding_outages WHERE firing_id = ?",
+                (firing_id,),
+            ).fetchall()
+        ]
+        still_ok = segment_qualifies(
+            active_row["start_sec"],
+            active_row["end_sec"],
+            readings,
+            outages,
+            spec["temp_min"],
+            spec["temp_max"],
+            spec["min_hold_seconds"],
+        )
+    if not still_ok:
+        conn.execute(
+            "UPDATE holding_signoffs SET status = 'resign_required', note = ?"
+            " WHERE id = ?",
+            ("资料或工艺改动后原签时段不再全段达标，须重新签字", active_row["id"]),
+        )
+
+
+@app.get("/api/firings/{firing_id}/holding")
+def get_holding(firing_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+    _require_locked_firing(conn, firing_id)
+    return _load_holding(conn, firing_id)
+
+
+@app.put("/api/firings/{firing_id}/holding/spec")
+def put_holding_spec(
+    firing_id: int, body: HoldingSpecIn, conn: sqlite3.Connection = Depends(get_conn)
+):
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, body.expected_revision)
+        _require_locked_firing(tx, firing_id)
+        tx.execute(
+            """INSERT INTO holding_specs(firing_id, temp_min, temp_max, min_hold_seconds)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(firing_id) DO UPDATE SET
+                 temp_min = excluded.temp_min,
+                 temp_max = excluded.temp_max,
+                 min_hold_seconds = excluded.min_hold_seconds,
+                 updated_at = datetime('now')""",
+            (firing_id, body.temp_min, body.temp_max, body.min_hold_seconds),
+        )
+        _reevaluate_latest_signoff(tx, firing_id)
+        revision = db.bump_revision(tx)
+    return {"revision": revision, "holding": _load_holding_after_commit(firing_id)}
+
+
+def _load_holding_after_commit(firing_id: int) -> dict[str, Any]:
+    conn = db.connect()
+    try:
+        return _load_holding(conn, firing_id)
+    finally:
+        conn.close()
+
+
+@app.put("/api/firings/{firing_id}/holding/readings")
+def put_holding_readings(
+    firing_id: int,
+    body: HoldingReadingsIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """整表替换测温记录（更正按写入顺序核对，失败整笔回滚，旧记录照旧）。"""
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, body.expected_revision)
+        _require_locked_firing(tx, firing_id)
+        tx.execute(
+            "DELETE FROM holding_readings WHERE firing_id = ?", (firing_id,)
+        )
+        tx.executemany(
+            "INSERT INTO holding_readings(firing_id, t_sec, temp_c) VALUES (?, ?, ?)",
+            [(firing_id, r.t_sec, r.temp_c) for r in body.readings],
+        )
+        _reevaluate_latest_signoff(tx, firing_id)
+        revision = db.bump_revision(tx)
+    return {"revision": revision, "holding": _load_holding_after_commit(firing_id)}
+
+
+@app.put("/api/firings/{firing_id}/holding/outages")
+def put_holding_outages(
+    firing_id: int,
+    body: HoldingOutagesIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """整表替换停电区间，可用于交班时补记漏记的停电。"""
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, body.expected_revision)
+        _require_locked_firing(tx, firing_id)
+        tx.execute(
+            "DELETE FROM holding_outages WHERE firing_id = ?", (firing_id,)
+        )
+        tx.executemany(
+            "INSERT INTO holding_outages(firing_id, start_sec, end_sec)"
+            " VALUES (?, ?, ?)",
+            [(firing_id, o.start_sec, o.end_sec) for o in body.outages],
+        )
+        _reevaluate_latest_signoff(tx, firing_id)
+        revision = db.bump_revision(tx)
+    return {"revision": revision, "holding": _load_holding_after_commit(firing_id)}
+
+
+@app.post("/api/firings/{firing_id}/holding/sign")
+def sign_holding(
+    firing_id: int, body: SignoffIn, conn: sqlite3.Connection = Depends(get_conn)
+):
+    """窑工对一段达标保温时段签字；提交时按最新资料全段复核。"""
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, body.expected_revision)
+        _require_locked_firing(tx, firing_id)
+        spec = tx.execute(
+            "SELECT * FROM holding_specs WHERE firing_id = ?", (firing_id,)
+        ).fetchone()
+        if spec is None:
+            raise ApiError(
+                400, "holding_spec_missing", "请先录入保温工艺要求（温度上下限与最短秒数）"
+            )
+        readings = [
+            (r["t_sec"], r["temp_c"])
+            for r in tx.execute(
+                "SELECT t_sec, temp_c FROM holding_readings WHERE firing_id = ?"
+                " ORDER BY t_sec",
+                (firing_id,),
+            ).fetchall()
+        ]
+        outages = [
+            (r["start_sec"], r["end_sec"])
+            for r in tx.execute(
+                "SELECT start_sec, end_sec FROM holding_outages WHERE firing_id = ?"
+                " ORDER BY start_sec",
+                (firing_id,),
+            ).fetchall()
+        ]
+        if not segment_qualifies(
+            body.start_sec,
+            body.end_sec,
+            readings,
+            outages,
+            spec["temp_min"],
+            spec["temp_max"],
+            spec["min_hold_seconds"],
+        ):
+            raise ApiError(
+                409,
+                "segment_not_qualified",
+                "提交的时段当前并非全段达标（温度出界、缺测、停电或时长不足），"
+                "请刷新后从最新合格段中选择。",
+            )
+        # 旧签单原样保留但退出 active；待复签的旧单也一并归档。
+        tx.execute(
+            "UPDATE holding_signoffs SET active = 0, status = 'superseded'"
+            " WHERE firing_id = ? AND active = 1",
+            (firing_id,),
+        )
+        cur = tx.execute(
+            "INSERT INTO holding_signoffs(firing_id, start_sec, end_sec, status, active)"
+            " VALUES (?, ?, ?, 'signed', 1)",
+            (firing_id, body.start_sec, body.end_sec),
+        )
+        signoff_id = cur.lastrowid
+        revision = db.bump_revision(tx)
+    return {
+        "revision": revision,
+        "signoff_id": signoff_id,
+        "holding": _load_holding_after_commit(firing_id),
     }
 
 

@@ -57,6 +57,52 @@ CREATE TABLE IF NOT EXISTS plans (
     created_at       TEXT    NOT NULL DEFAULT (datetime('now')),
     confirmed_at     TEXT
 );
+
+-- 每个已确认炉次至多一份保温工艺要求（上下限、最短保温秒数）。
+CREATE TABLE IF NOT EXISTS holding_specs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    firing_id        INTEGER NOT NULL UNIQUE REFERENCES firings(id),
+    temp_min         INTEGER NOT NULL,
+    temp_max         INTEGER NOT NULL,
+    min_hold_seconds INTEGER NOT NULL,
+    updated_at       TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 测温记录：开烧后整秒时刻 + 整数温度，每炉至多 200 条（应用层校验）。
+CREATE TABLE IF NOT EXISTS holding_readings (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    firing_id INTEGER NOT NULL REFERENCES firings(id),
+    t_sec     INTEGER NOT NULL,
+    temp_c    INTEGER NOT NULL,
+    UNIQUE(firing_id, t_sec)
+);
+
+-- 停电区间：含起点、不含终点；同炉区间互不重叠（应用层校验）。
+CREATE TABLE IF NOT EXISTS holding_outages (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    firing_id INTEGER NOT NULL REFERENCES firings(id),
+    start_sec INTEGER NOT NULL,
+    end_sec   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_holding_outages_firing
+    ON holding_outages(firing_id, start_sec);
+
+-- 保温签单：同一炉次只保留最新一条为 active；重签后旧单变 superseded。
+-- 资料改动导致原签时段不再全段达标时，active 单变 resign_required，
+-- 原签时段原样保留，必须重新签字。
+CREATE TABLE IF NOT EXISTS holding_signoffs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    firing_id    INTEGER NOT NULL REFERENCES firings(id),
+    start_sec    INTEGER NOT NULL,
+    end_sec      INTEGER NOT NULL,
+    status       TEXT    NOT NULL
+                 CHECK (status IN ('signed', 'resign_required', 'superseded')),
+    active       INTEGER NOT NULL DEFAULT 1,
+    note         TEXT,
+    created_at   TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_holding_signoffs_firing
+    ON holding_signoffs(firing_id, id);
 """
 
 
@@ -83,7 +129,7 @@ def init_db(path: str | None = None) -> None:
         conn.executescript(SCHEMA)
         conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('revision', '0')")
         conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '1')"
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '2')"
         )
     finally:
         conn.close()

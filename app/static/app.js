@@ -7,6 +7,12 @@ const state = {
   draft: null,
   editingPiece: null,
   editingFiring: null,
+  lockedPieces: [],
+  lockedFirings: [],
+  confirmed: [],
+  holdingSummary: {},
+  holdingDetails: {},
+  openHolding: null,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -56,8 +62,12 @@ async function loadState() {
     draft: data.draft,
     confirmed: data.confirmed,
     limits: data.limits,
+    holdingSummary: data.holding || {},
   });
   render();
+  if (state.openHolding !== null) {
+    await loadHolding(state.openHolding, true).catch((err) => showBanner(err.message, "error"));
+  }
 }
 
 function render() {
@@ -174,8 +184,8 @@ function layerHtml(label, layer) {
 function renderLocked() {
   const lockedPieces = state.lockedPieces || [];
   const lockedFirings = state.lockedFirings || [];
-  const card = $("#locked-card");
   const confirmed = state.confirmed || [];
+  const card = $("#locked-card");
   if (!lockedPieces.length && !lockedFirings.length && !confirmed.length) {
     card.hidden = true;
     return;
@@ -184,13 +194,235 @@ function renderLocked() {
   const plans = (confirmed || []).map((plan) => {
     const pieceNames = (plan.scheduled || []).map((s) => escapeHtml(s.piece_name)).join("、");
     return `<div class="locked-plan">
-      <b>草案 #${plan.id}</b> 确认于 ${plan.confirmed_at || "?"}<br>
-      <span class="muted">锁定作品：</span>${pieceNames || "无"}<br>
-      <span class="muted">锁定炉次：</span>${(plan.firings || []).length ? plan.firings.map((f) => f.unload_date + " 出炉").join("、") : "无"}
+      <b>排单 #${plan.id}</b> 确认于 ${plan.confirmed_at || "?"}<br>
+      <span class="muted">锁定作品：</span>${pieceNames || "无"}
     </div>`;
   }).join("");
-  $("#locked-list").innerHTML = plans || '<div class="empty">没有已确认的排单。</div>';
+
+  const firingBlocks = lockedFirings.map((f) => holdingBlockHtml(f)).join("");
+  $("#locked-list").innerHTML = `
+    ${plans ? `<div class="locked-plans">${plans}</div>` : ""}
+    ${firingBlocks}
+  `;
 }
+
+// ---------------------------------------------------------------- holding
+function statusBadge(signoff) {
+  if (!signoff) return '<span class="status none">未签字</span>';
+  const cls = signoff.status === "signed" ? "ok"
+    : signoff.status === "resign_required" ? "warn" : "muted";
+  return `<span class="status ${cls}">${escapeHtml(signoff.status_text)}</span>`;
+}
+
+function holdingBlockHtml(firing) {
+  const summary = state.holdingSummary[firing.id] || {};
+  const latest = summary.latest_signoff || null;
+  const spec = summary.spec;
+  const open = state.openHolding === firing.id;
+  const detail = state.holdingDetails[firing.id];
+  return `
+  <div class="holding-block" data-firing="${firing.id}">
+    <div class="holding-head">
+      <div class="row-main">
+        <span class="row-title">炉次 #${firing.id} · ${firing.unload_date} 出炉</span>
+        <span class="row-sub">
+          测温 ${summary.reading_count || 0} 条 · 停电 ${summary.outage_count || 0} 段
+          ${spec ? ` · 保温要求 ${spec.temp_min}–${spec.temp_max}℃ / ≥${spec.min_hold_seconds} 秒` : " · 尚未录入保温工艺要求"}
+        </span>
+      </div>
+      <div class="holding-head-right">
+        ${statusBadge(latest)}
+        ${latest ? `<span class="row-sub">最近签字：[${latest.start_sec}, ${latest.end_sec}) · ${latest.created_at || ""}</span>` : ""}
+        <button class="small ghost" data-toggle-holding="${firing.id}">${open ? "收起" : "保温签单"}</button>
+      </div>
+    </div>
+    ${open ? holdingDetailHtml(firing.id, detail) : ""}
+  </div>`;
+}
+
+function holdingDetailHtml(firingId, detail) {
+  if (!detail) return '<div class="holding-body empty">加载中…</div>';
+  const spec = detail.spec || { temp_min: 1200, temp_max: 1220, min_hold_seconds: 60 };
+  const readingsText = detail.readings.map((r) => `${r.t_sec},${r.temp_c}`).join("\n");
+  const outagesText = detail.outages.map((o) => `${o.start_sec},${o.end_sec}`).join("\n");
+  const maxReadings = detail.limits ? detail.limits.readings : 200;
+
+  const segments = detail.segments.length
+    ? detail.segments.map((s) => `
+        <li class="seg-row">
+          <code>[${s.start_sec}, ${s.end_sec})</code>
+          <span class="muted">长 ${s.duration_sec} 秒</span>
+          <button class="small primary" data-sign-seg="${firingId}"
+                  data-start="${s.start_sec}" data-end="${s.end_sec}">签字</button>
+        </li>`).join("")
+    : '<li class="empty">当前没有满足温度、停电与时长要求的连续段。</li>';
+
+  const history = detail.signoffs.length
+    ? detail.signoffs.map((s) => `
+        <li>
+          ${statusBadge(s)}
+          <code>[${s.start_sec}, ${s.end_sec})</code>
+          <span class="muted">${s.duration_sec} 秒 · ${s.created_at || ""}${s.note ? " · " + escapeHtml(s.note) : ""}</span>
+        </li>`).join("")
+    : '<li class="empty">还没有签单。</li>';
+
+  return `
+  <div class="holding-body">
+    <form class="holding-form" data-holding-form="spec" data-firing="${firingId}">
+      <label>温度下限（整数℃）<input name="temp_min" type="number" required value="${spec.temp_min}"></label>
+      <label>温度上限（整数℃）<input name="temp_max" type="number" required value="${spec.temp_max}"></label>
+      <label>最短保温秒数<input name="min_hold_seconds" type="number" min="1" required value="${spec.min_hold_seconds}"></label>
+      <div class="form-actions"><button class="small primary" type="submit">保存工艺要求</button></div>
+    </form>
+
+    <form class="holding-form" data-holding-form="readings" data-firing="${firingId}">
+      <label class="wide">
+        测温记录（每行 <code>秒,温度</code>，至多 ${maxReadings} 条；相邻间隔 &gt; 60 秒算缺测）
+        <textarea name="rows" rows="5" placeholder="0,1200&#10;10,1201">${escapeHtml(readingsText)}</textarea>
+      </label>
+      <div class="form-actions"><button class="small primary" type="submit">整表替换测温记录</button></div>
+    </form>
+
+    <form class="holding-form" data-holding-form="outages" data-firing="${firingId}">
+      <label class="wide">
+        停电区间（每行 <code>起点秒,终点秒</code>，含起点不含终点，区间不可重叠）
+        <textarea name="rows" rows="3" placeholder="300,420">${escapeHtml(outagesText)}</textarea>
+      </label>
+      <div class="form-actions"><button class="small primary" type="submit">整表替换停电区间（可补记）</button></div>
+    </form>
+
+    <div class="holding-segments">
+      <h3>当前达标连续段（按精确时刻，闭区间温度 · 无停电 · 够长）</h3>
+      <ul class="seg-list">${segments}</ul>
+    </div>
+
+    <div class="holding-history">
+      <h3>签单记录（更正按写入顺序核对；退回时原记录照旧）</h3>
+      <ul class="sign-list">${history}</ul>
+    </div>
+  </div>`;
+}
+
+function parseRows(text, label) {
+  const rows = [];
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    const parts = line.split(/[,\s，\t]+/).filter(Boolean);
+    if (parts.length !== 2 || !/^-?\d+$/.test(parts[0]) || !/^-?\d+$/.test(parts[1])) {
+      throw new Error(`${label}行格式错误：「${line}」应为「秒,温度」两个整数`);
+    }
+    rows.push(parts.map(Number));
+  }
+  return rows;
+}
+
+async function loadHolding(firingId, silent = false) {
+  const detail = await api(`/api/firings/${firingId}/holding`);
+  state.holdingDetails[firingId] = detail;
+  state.openHolding = firingId;
+  render();
+  if (!silent) showBanner("保温资料已刷新。", "info");
+}
+
+async function saveHoldingForm(form) {
+  const firingId = Number(form.dataset.firing);
+  const kind = form.dataset.holdingForm;
+  let url;
+  let body;
+  if (kind === "spec") {
+    url = `/api/firings/${firingId}/holding/spec`;
+    body = {
+      temp_min: Number(form.temp_min.value),
+      temp_max: Number(form.temp_max.value),
+      min_hold_seconds: Number(form.min_hold_seconds.value),
+      expected_revision: state.revision,
+    };
+  } else if (kind === "readings") {
+    const rows = parseRows(form.rows.value, "测温记录");
+    if (rows.length > 200) throw new Error("测温记录至多 200 条");
+    const times = rows.map((r) => r[0]);
+    if (new Set(times).size !== times.length) throw new Error("测温记录的时刻不能重复");
+    url = `/api/firings/${firingId}/holding/readings`;
+    body = {
+      readings: rows.map(([t_sec, temp_c]) => ({ t_sec, temp_c })),
+      expected_revision: state.revision,
+    };
+  } else {
+    const rows = parseRows(form.rows.value, "停电区间");
+    const ordered = rows.map(([start_sec, end_sec]) => ({ start_sec, end_sec }))
+      .sort((a, b) => a.start_sec - b.start_sec);
+    for (const o of ordered) {
+      if (o.end_sec <= o.start_sec) throw new Error("停电终点须严格晚于起点（含起点不含终点）");
+    }
+    for (let i = 1; i < ordered.length; i += 1) {
+      if (ordered[i].start_sec < ordered[i - 1].end_sec) {
+        throw new Error("停电区间不能相互重叠");
+      }
+    }
+    url = `/api/firings/${firingId}/holding/outages`;
+    body = { outages: ordered, expected_revision: state.revision };
+  }
+  const data = await api(url, { method: "PUT", body: JSON.stringify(body) });
+  state.holdingDetails[firingId] = data.holding;
+  state.revision = data.revision;
+  await loadState();
+  showBanner("已保存；若原签时段不再达标，签单已转为待复签。", "info");
+}
+
+async function signSegment(firingId, startSec, endSec) {
+  if (!confirm(`确认对保温时段 [${startSec}, ${endSec})（含起点不含终点，长 ${endSec - startSec} 秒）签字？`)) return;
+  try {
+    const data = await api(`/api/firings/${firingId}/holding/sign`, {
+      method: "POST",
+      body: JSON.stringify({
+        start_sec: startSec,
+        end_sec: endSec,
+        expected_revision: state.revision,
+      }),
+    });
+    state.holdingDetails[firingId] = data.holding;
+    state.revision = data.revision;
+    await loadState();
+    showBanner("签字成功。", "info");
+  } catch (err) {
+    handleError(err);
+    await loadState().catch(() => {});
+    await loadHolding(firingId, true).catch(() => {});
+  }
+}
+
+$("#locked-list").addEventListener("click", async (e) => {
+  const toggleId = e.target.dataset.toggleHolding;
+  if (toggleId) {
+    const id = Number(toggleId);
+    if (state.openHolding === id) {
+      state.openHolding = null;
+      render();
+    } else {
+      try { await loadHolding(id); } catch (err) { handleError(err); }
+    }
+    return;
+  }
+  const signBtn = e.target.closest("[data-sign-seg]");
+  if (signBtn) {
+    await signSegment(
+      Number(signBtn.dataset.signSeg),
+      Number(signBtn.dataset.start),
+      Number(signBtn.dataset.end),
+    );
+  }
+});
+
+$("#locked-list").addEventListener("submit", async (e) => {
+  const form = e.target.closest("[data-holding-form]");
+  if (!form) return;
+  e.preventDefault();
+  try {
+    await saveHoldingForm(form);
+  } catch (err) {
+    handleError(err);
+  }
+});
 
 // ---------------------------------------------------------------- forms
 const pieceForm = $("#piece-form");
