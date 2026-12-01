@@ -1,0 +1,544 @@
+"""装窑排单 Web 应用：待烧作品/可用炉次的增删改、分层排单生成、确认锁定。"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import date
+from pathlib import Path
+from contextlib import asynccontextmanager
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+from . import db
+from .planner import Firing, Piece, build_plan
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+MAX_PIECES = 8
+MAX_FIRINGS = 3
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    yield
+
+
+app = FastAPI(title="陶瓷工作室装窑排单", lifespan=lifespan)
+
+
+# --------------------------------------------------------------------------
+# Request models / validation
+# --------------------------------------------------------------------------
+class PieceIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    kiln_slots: Annotated[int, Field(ge=1, le=64)]
+    weight_g: Annotated[int, Field(ge=1, le=200_000)]
+    curve: str = Field(min_length=1, max_length=40)
+    glaze_group: str = Field(min_length=1, max_length=40)
+    due_date: date
+
+    @field_validator("name", "curve", "glaze_group")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("不能为空")
+        return value
+
+
+class FiringIn(BaseModel):
+    unload_date: date
+    lower_slots: Annotated[int, Field(ge=0, le=64)]
+    lower_load_g: Annotated[int, Field(ge=0, le=1_000_000)]
+    upper_slots: Annotated[int, Field(ge=0, le=64)]
+    upper_load_g: Annotated[int, Field(ge=0, le=1_000_000)]
+
+class ExpectedRevision(BaseModel):
+    expected_revision: Annotated[int, Field(ge=0)]
+
+
+class Mutation(PieceIn, ExpectedRevision):
+    pass
+
+
+class FiringMutation(FiringIn, ExpectedRevision):
+    pass
+
+
+class ConfirmIn(BaseModel):
+    expected_revision: Annotated[int, Field(ge=0)]
+
+
+# --------------------------------------------------------------------------
+# Database plumbing
+# --------------------------------------------------------------------------
+def get_conn():
+    conn = db.connect()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+class ApiError(Exception):
+    """Aborts a request; raised inside a write transaction to force ROLLBACK."""
+
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+@app.exception_handler(ApiError)
+async def api_error_handler(_request: Request, exc: ApiError):
+    return JSONResponse(
+        status_code=exc.status, content={"detail": exc.message, "code": exc.code}
+    )
+
+
+@app.exception_handler(sqlite3.OperationalError)
+async def sqlite_busy_handler(_request: Request, exc: sqlite3.OperationalError):
+    # A timed-out BEGIN IMMEDIATE rolled back; nothing partial was written.
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "数据库正忙，本次操作已完整回滚，请稍后重试", "code": "db_busy"},
+    )
+
+
+# --------------------------------------------------------------------------
+# Serialization helpers
+# --------------------------------------------------------------------------
+def _piece_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "seq": row["seq"],
+        "name": row["name"],
+        "kiln_slots": row["kiln_slots"],
+        "weight_g": row["weight_g"],
+        "curve": row["curve"],
+        "glaze_group": row["glaze_group"],
+        "due_date": row["due_date"],
+        "locked": bool(row["locked"]),
+        "locked_plan_id": row["locked_plan_id"],
+    }
+
+
+def _firing_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "seq": row["seq"],
+        "unload_date": row["unload_date"],
+        "lower_slots": row["lower_slots"],
+        "lower_load_g": row["lower_load_g"],
+        "upper_slots": row["upper_slots"],
+        "upper_load_g": row["upper_load_g"],
+        "locked": bool(row["locked"]),
+        "locked_plan_id": row["locked_plan_id"],
+    }
+
+
+def _plan_row(row: sqlite3.Row) -> dict[str, Any]:
+    payload = json.loads(row["payload"])
+    payload["id"] = row["id"]
+    payload["status"] = row["status"]
+    payload["source_revision"] = row["source_revision"]
+    payload["created_at"] = row["created_at"]
+    payload["confirmed_at"] = row["confirmed_at"]
+    return payload
+
+
+def _active_pieces(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM pieces WHERE locked = 0 ORDER BY seq, id"
+    ).fetchall()
+
+
+def _active_firings(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM firings WHERE locked = 0 ORDER BY seq, id"
+    ).fetchall()
+
+
+def _require_revision(conn: sqlite3.Connection, expected: int) -> None:
+    current = db.get_revision(conn)
+    if expected != current:
+        raise ApiError(
+            409,
+            "revision_conflict",
+            f"资料已被其他操作更新（当前版本 {current}，你的版本 {expected}）。"
+            "本次修改未写入，请刷新后重试。",
+        )
+
+
+def _next_seq(conn: sqlite3.Connection, table: str) -> int:
+    row = conn.execute(f"SELECT MAX(seq) AS m FROM {table}").fetchone()
+    highest = row["m"] or 0
+    for candidate in range(1, highest + 2):
+        if not conn.execute(
+            f"SELECT 1 FROM {table} WHERE seq = ?", (candidate,)
+        ).fetchone():
+            return candidate
+    return highest + 1
+
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+@app.get("/api/state")
+def state(conn: sqlite3.Connection = Depends(get_conn)):
+    revision = db.get_revision(conn)
+    pieces = _active_pieces(conn)
+    firings = _active_firings(conn)
+    locked_pieces = conn.execute(
+        "SELECT * FROM pieces WHERE locked = 1 ORDER BY locked_plan_id, seq"
+    ).fetchall()
+    locked_firings = conn.execute(
+        "SELECT * FROM firings WHERE locked = 1 ORDER BY locked_plan_id, seq"
+    ).fetchall()
+    draft_row = conn.execute(
+        "SELECT * FROM plans WHERE status = 'draft' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    confirmed = conn.execute(
+        "SELECT * FROM plans WHERE status = 'confirmed' ORDER BY id DESC LIMIT 100"
+    ).fetchall()
+    return {
+        "revision": revision,
+        "limits": {"pieces": MAX_PIECES, "firings": MAX_FIRINGS},
+        "pieces": [_piece_row(r) for r in pieces],
+        "firings": [_firing_row(r) for r in firings],
+        "locked_pieces": [_piece_row(r) for r in locked_pieces],
+        "locked_firings": [_firing_row(r) for r in locked_firings],
+        "draft": _plan_row(draft_row) if draft_row else None,
+        "confirmed": [_plan_row(r) for r in confirmed],
+    }
+
+
+# --------------------------------------------------------------------------
+# Piece CRUD
+# --------------------------------------------------------------------------
+@app.post("/api/pieces")
+def create_piece(body: Mutation, conn: sqlite3.Connection = Depends(get_conn)):
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, body.expected_revision)
+        count = tx.execute("SELECT COUNT(*) AS c FROM pieces WHERE locked = 0").fetchone()["c"]
+        if count >= MAX_PIECES:
+            raise ApiError(400, "piece_limit", f"待烧作品最多 {MAX_PIECES} 件")
+        seq = _next_seq(tx, "pieces")
+        tx.execute(
+            """INSERT INTO pieces(name, seq, kiln_slots, weight_g, curve, glaze_group, due_date)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                body.name,
+                seq,
+                body.kiln_slots,
+                body.weight_g,
+                body.curve,
+                body.glaze_group,
+                body.due_date.isoformat(),
+            ),
+        )
+        db.invalidate_open_plans(tx)
+        revision = db.bump_revision(tx)
+    return {"revision": revision}
+
+
+@app.put("/api/pieces/{piece_id}")
+def update_piece(
+    piece_id: int, body: Mutation, conn: sqlite3.Connection = Depends(get_conn)
+):
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, body.expected_revision)
+        row = tx.execute("SELECT * FROM pieces WHERE id = ?", (piece_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "piece_missing", "作品不存在")
+        if row["locked"]:
+            raise ApiError(409, "piece_locked", "作品已随确认的排单锁定，不能修改")
+        tx.execute(
+            """UPDATE pieces SET name=?, kiln_slots=?, weight_g=?, curve=?,
+                      glaze_group=?, due_date=?, updated_at=datetime('now')
+               WHERE id = ?""",
+            (
+                body.name,
+                body.kiln_slots,
+                body.weight_g,
+                body.curve,
+                body.glaze_group,
+                body.due_date.isoformat(),
+                piece_id,
+            ),
+        )
+        # Even editing back to the previous value invalidates the draft.
+        db.invalidate_open_plans(tx)
+        revision = db.bump_revision(tx)
+    return {"revision": revision}
+
+
+@app.delete("/api/pieces/{piece_id}")
+def delete_piece(
+    piece_id: int, expected_revision: int, conn: sqlite3.Connection = Depends(get_conn)
+):
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, expected_revision)
+        row = tx.execute("SELECT * FROM pieces WHERE id = ?", (piece_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "piece_missing", "作品不存在")
+        if row["locked"]:
+            raise ApiError(409, "piece_locked", "作品已随确认的排单锁定，不能删除")
+        tx.execute("DELETE FROM pieces WHERE id = ?", (piece_id,))
+        db.invalidate_open_plans(tx)
+        revision = db.bump_revision(tx)
+    return {"revision": revision}
+
+
+# --------------------------------------------------------------------------
+# Firing CRUD
+# --------------------------------------------------------------------------
+def _check_layers(body: FiringIn) -> None:
+    if body.lower_slots == 0 and body.upper_slots == 0:
+        raise ApiError(400, "no_capacity", "两层窑位均为 0，炉次没有可装窑位")
+    if body.lower_slots == 0 and body.lower_load_g > 0:
+        raise ApiError(400, "layer_empty", "下层窑位为 0 却有载重上限")
+    if body.upper_slots == 0 and body.upper_load_g > 0:
+        raise ApiError(400, "layer_empty", "上层窑位为 0 却有载重上限")
+
+
+@app.post("/api/firings")
+def create_firing(body: FiringMutation, conn: sqlite3.Connection = Depends(get_conn)):
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, body.expected_revision)
+        _check_layers(body)
+        count = tx.execute("SELECT COUNT(*) AS c FROM firings WHERE locked = 0").fetchone()["c"]
+        if count >= MAX_FIRINGS:
+            raise ApiError(400, "firing_limit", f"可用炉次最多 {MAX_FIRINGS} 个")
+        seq = _next_seq(tx, "firings")
+        tx.execute(
+            """INSERT INTO firings(seq, unload_date, lower_slots, lower_load_g,
+                                   upper_slots, upper_load_g)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                seq,
+                body.unload_date.isoformat(),
+                body.lower_slots,
+                body.lower_load_g,
+                body.upper_slots,
+                body.upper_load_g,
+            ),
+        )
+        db.invalidate_open_plans(tx)
+        revision = db.bump_revision(tx)
+    return {"revision": revision}
+
+
+@app.put("/api/firings/{firing_id}")
+def update_firing(
+    firing_id: int, body: FiringMutation, conn: sqlite3.Connection = Depends(get_conn)
+):
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, body.expected_revision)
+        row = tx.execute("SELECT * FROM firings WHERE id = ?", (firing_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "firing_missing", "炉次不存在")
+        if row["locked"]:
+            raise ApiError(409, "firing_locked", "炉次已随确认的排单锁定，不能修改")
+        _check_layers(body)
+        tx.execute(
+            """UPDATE firings SET unload_date=?, lower_slots=?, lower_load_g=?,
+                      upper_slots=?, upper_load_g=?, updated_at=datetime('now')
+               WHERE id = ?""",
+            (
+                body.unload_date.isoformat(),
+                body.lower_slots,
+                body.lower_load_g,
+                body.upper_slots,
+                body.upper_load_g,
+                firing_id,
+            ),
+        )
+        db.invalidate_open_plans(tx)
+        revision = db.bump_revision(tx)
+    return {"revision": revision}
+
+
+@app.delete("/api/firings/{firing_id}")
+def delete_firing(
+    firing_id: int, expected_revision: int, conn: sqlite3.Connection = Depends(get_conn)
+):
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, expected_revision)
+        row = tx.execute("SELECT * FROM firings WHERE id = ?", (firing_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "firing_missing", "炉次不存在")
+        if row["locked"]:
+            raise ApiError(409, "firing_locked", "炉次已随确认的排单锁定，不能删除")
+        tx.execute("DELETE FROM firings WHERE id = ?", (firing_id,))
+        db.invalidate_open_plans(tx)
+        revision = db.bump_revision(tx)
+    return {"revision": revision}
+
+
+# --------------------------------------------------------------------------
+# Plans
+# --------------------------------------------------------------------------
+def _load_planner_inputs(conn: sqlite3.Connection):
+    pieces = [
+        Piece(
+            id=r["id"],
+            seq=r["seq"],
+            name=r["name"],
+            kiln_slots=r["kiln_slots"],
+            weight_g=r["weight_g"],
+            curve=r["curve"],
+            glaze_group=r["glaze_group"],
+            due_date=r["due_date"],
+        )
+        for r in _active_pieces(conn)
+    ]
+    firings = [
+        Firing(
+            id=r["id"],
+            seq=r["seq"],
+            unload_date=r["unload_date"],
+            lower_slots=r["lower_slots"],
+            lower_load_g=r["lower_load_g"],
+            upper_slots=r["upper_slots"],
+            upper_load_g=r["upper_load_g"],
+        )
+        for r in _active_firings(conn)
+    ]
+    return pieces, firings
+
+
+@app.post("/api/plans")
+def create_plan(
+    body: ConfirmIn,
+    from_draft_id: int | None = None,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Generate a fresh draft (a "replan" reuses the entered works/firings)."""
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, body.expected_revision)
+        revision = db.get_revision(tx)
+        pieces, firings = _load_planner_inputs(tx)
+        if not pieces:
+            raise ApiError(400, "no_pieces", "请先录入至少一件待烧作品")
+        if not firings:
+            raise ApiError(400, "no_firings", "请先录入至少一个可用炉次")
+        if from_draft_id is not None:
+            old = tx.execute("SELECT * FROM plans WHERE id = ?", (from_draft_id,)).fetchone()
+            if old is None or old["status"] != "draft" or old["source_revision"] != revision:
+                raise ApiError(
+                    409,
+                    "draft_not_current",
+                    "要重排的草案已作废或不是当前草案，请刷新页面后直接重新生成",
+                )
+        result = build_plan(pieces, firings)
+        tx.execute("UPDATE plans SET status = 'superseded' WHERE status = 'draft'")
+        payload = json.dumps(result, ensure_ascii=False)
+        cur = tx.execute(
+            "INSERT INTO plans(source_revision, status, payload) VALUES (?, 'draft', ?)",
+            (revision, payload),
+        )
+        plan_id = cur.lastrowid
+        # The plan itself is not a data edit; revision stays the same so a
+        # freshly generated draft is immediately confirmable.
+    return {"plan_id": plan_id, "revision": revision, "plan": result}
+
+
+@app.get("/api/plans/{plan_id}")
+def get_plan(plan_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+    row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+    if row is None:
+        raise ApiError(404, "plan_missing", "排单不存在")
+    result = _plan_row(row)
+    current = db.get_revision(conn)
+    result["current"] = (
+        row["status"] == "draft" and row["source_revision"] == current
+    )
+    return result
+
+
+@app.post("/api/plans/{plan_id}/confirm")
+def confirm_plan(
+    plan_id: int, body: ConfirmIn, conn: sqlite3.Connection = Depends(get_conn)
+):
+    """Confirm only the current draft and lock scheduled works + used firings.
+
+    Everything happens in one IMMEDIATE transaction: either the whole plan is
+    confirmed and every lock is applied, or nothing at all is changed.
+    """
+    with db.write_transaction(conn) as tx:
+        _require_revision(tx, body.expected_revision)
+        revision = db.get_revision(tx)
+        row = tx.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "plan_missing", "排单不存在")
+        if row["status"] == "confirmed":
+            raise ApiError(409, "already_confirmed", "该排单已经确认")
+        if row["status"] != "draft" or row["source_revision"] != revision:
+            raise ApiError(
+                409,
+                "stale_draft",
+                "草案对应的作品或炉次已改动，草案已作废，请先重排再确认",
+            )
+        payload = json.loads(row["payload"])
+        piece_ids = [s["piece_id"] for s in payload["scheduled"]]
+        firing_ids = [f["firing_id"] for f in payload["firings"]]
+
+        for piece_id in piece_ids:
+            piece = tx.execute(
+                "SELECT * FROM pieces WHERE id = ? AND locked = 0", (piece_id,)
+            ).fetchone()
+            if piece is None:
+                raise ApiError(
+                    409, "stale_draft", "草案中的作品已不可用，请重排后再确认"
+                )
+        for firing_id in firing_ids:
+            firing = tx.execute(
+                "SELECT * FROM firings WHERE id = ? AND locked = 0", (firing_id,)
+            ).fetchone()
+            if firing is None:
+                raise ApiError(
+                    409, "stale_draft", "草案中的炉次已不可用，请重排后再确认"
+                )
+
+        for piece_id in piece_ids:
+            tx.execute(
+                "UPDATE pieces SET locked = 1, locked_plan_id = ? WHERE id = ?",
+                (plan_id, piece_id),
+            )
+        for firing_id in firing_ids:
+            tx.execute(
+                "UPDATE firings SET locked = 1, locked_plan_id = ? WHERE id = ?",
+                (plan_id, firing_id),
+            )
+        tx.execute(
+            "UPDATE plans SET status = 'confirmed', confirmed_at = datetime('now') WHERE id = ?",
+            (plan_id,),
+        )
+        # Locking removes works/firings from the active pool, and open drafts
+        # must not survive a confirmed plan.
+        tx.execute("UPDATE plans SET status = 'superseded' WHERE status = 'draft'")
+        revision = db.bump_revision(tx)
+    return {
+        "revision": revision,
+        "locked_pieces": piece_ids,
+        "locked_firings": firing_ids,
+    }
+
+
+# --------------------------------------------------------------------------
+# Static UI
+# --------------------------------------------------------------------------
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC_DIR / "index.html")

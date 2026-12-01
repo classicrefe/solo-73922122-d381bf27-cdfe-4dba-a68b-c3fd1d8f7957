@@ -1,0 +1,18 @@
+services:
+  kiln:
+    build: .
+    image: kiln-scheduler:latest
+    ports:
+      - "8000:8000"
+    environment:
+      KILN_DB_PATH: /data/kiln.db
+    volumes:
+      - kiln-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/state')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  kiln-data:

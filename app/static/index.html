@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>陶瓷工作室 · 装窑排单</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header>
+  <h1>陶瓷工作室 · 装窑排单</h1>
+  <div class="meta">
+    <span id="revision-badge" class="badge">版本 –</span>
+    <button id="refresh-btn" class="ghost" type="button">刷新资料</button>
+  </div>
+</header>
+
+<div id="banner" class="banner" hidden></div>
+
+<main>
+  <section class="card">
+    <div class="card-head">
+      <h2>待烧作品</h2>
+      <span id="piece-count" class="count">0 / 8</span>
+    </div>
+    <p class="hint">每件作品只放一层；同炉作品必须使用同一种烧成曲线和同一种釉料组。</p>
+    <div id="piece-list" class="row-list"></div>
+    <details id="piece-details">
+      <summary id="piece-details-label">+ 添加作品</summary>
+      <form id="piece-form" class="grid-form">
+        <input type="hidden" name="id">
+        <label>名称<input name="name" required maxlength="40" placeholder="如：青瓷茶碗"></label>
+        <label>窑位数<input name="kiln_slots" type="number" min="1" max="64" required value="1"></label>
+        <label>重量（克）<input name="weight_g" type="number" min="1" max="200000" required value="500"></label>
+        <label>烧成曲线<input name="curve" required maxlength="40" placeholder="如：还原 9h"></label>
+        <label>釉料组<input name="glaze_group" required maxlength="40" placeholder="如：青釉组"></label>
+        <label>交期<input name="due_date" type="date" required></label>
+        <div class="form-actions">
+          <button type="submit" class="primary">保存作品</button>
+          <button type="button" class="ghost" id="piece-cancel" hidden>取消编辑</button>
+        </div>
+      </form>
+    </details>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>可用炉次</h2>
+      <span id="firing-count" class="count">0 / 3</span>
+    </div>
+    <p class="hint">每炉两层，各自有窑位上限与载重上限。出炉日期须不晚于作品交期。</p>
+    <div id="firing-list" class="row-list"></div>
+    <details id="firing-details">
+      <summary id="firing-details-label">+ 添加炉次</summary>
+      <form id="firing-form" class="grid-form">
+        <input type="hidden" name="id">
+        <label>出炉日期<input name="unload_date" type="date" required></label>
+        <label>下层窑位<input name="lower_slots" type="number" min="0" max="64" required value="4"></label>
+        <label>下层载重（克）<input name="lower_load_g" type="number" min="0" max="1000000" required value="3000"></label>
+        <label>上层窑位<input name="upper_slots" type="number" min="0" max="64" required value="4"></label>
+        <label>上层载重（克）<input name="upper_load_g" type="number" min="0" max="1000000" required value="2500"></label>
+        <div class="form-actions">
+          <button type="submit" class="primary">保存炉次</button>
+          <button type="button" class="ghost" id="firing-cancel" hidden>取消编辑</button>
+        </div>
+      </form>
+    </details>
+  </section>
+
+  <section class="card plan-card">
+    <div class="card-head">
+      <h2>分层排单</h2>
+      <div class="form-actions">
+        <button id="plan-btn" type="button" class="primary">生成排单</button>
+        <button id="confirm-btn" type="button" class="confirm" hidden disabled>确认当前草案</button>
+      </div>
+    </div>
+    <p class="hint">目标：先尽量多排作品，再尽量少用炉次。改动作品或炉次后旧草案作废，需重新生成。</p>
+    <div id="plan-status"></div>
+    <div id="plan-output"></div>
+  </section>
+
+  <section class="card" id="locked-card" hidden>
+    <div class="card-head"><h2>已确认并锁定</h2></div>
+    <div id="locked-list"></div>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
